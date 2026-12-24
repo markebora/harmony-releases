@@ -22,7 +22,7 @@ concurrency: release
 
 env:
   # The PRIVATE repository with the Harmony source code. Change this line if yours has another name.
-  SOURCE_REPO: markebora/worship-chords
+  SOURCE_REPO: markebora/harmony
 
 jobs:
   android:
