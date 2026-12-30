@@ -13,7 +13,7 @@ on:
         description: 'Version number without the v, for example 1.0.1 (higher than the last one)'
         required: true
       notes:
-        description: 'What is new in this version (shown in the app)'
+        description: 'What is new. Leave this empty to use RELEASE-NOTES.md of the harmony repository'
         required: false
         default: ''
 
@@ -149,6 +149,28 @@ jobs:
           distribution: temurin
           java-version: 21
 
+      # The app (Settings, Updates) shows RELEASE-NOTES.md too, so one file is enough for both
+      - name: Get the release notes
+        env:
+          NOTES: ${{ inputs.notes }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          FILE=src/RELEASE-NOTES.md
+          if [ -n "$NOTES" ]; then
+            printf '%s\n' "$NOTES" > notes.md
+          elif [ -s "$FILE" ]; then
+            tr -d '\r' < "$FILE" | sed '1s/^\xEF\xBB\xBF//' > notes.md
+            NEW=$(tr -s '[:space:]' ' ' < notes.md | sed 's/^ //; s/ $//')
+            OLD=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30" --jq '.[] | select(.tag_name != "v" + env.VERSION) | .body // "" | gsub("\\s+"; " ") | sub("^ "; "") | sub(" $"; "")')
+            if grep -qxF -- "$NEW" <<< "$OLD"; then
+              echo "::error::RELEASE-NOTES.md still has the text of an earlier version. Change it in the harmony repository, then run this again."; exit 1
+            fi
+          else
+            echo "::warning::There is no RELEASE-NOTES.md and nothing was typed, so this version has no notes."; : > notes.md
+          fi
+          if [ "$(wc -m < notes.md)" -gt 6000 ]; then echo "::warning::The app shows only the first 6,000 characters of the notes."; fi
+          cat notes.md
+
       - name: Create the Android project
         env:
           APP_VERSION: ${{ inputs.version }}
@@ -170,8 +192,6 @@ jobs:
           ./gradlew --no-daemon assembleRelease
 
       - name: Check the app and prepare the files
-        env:
-          NOTES: ${{ inputs.notes }}
         run: |
           mkdir out
           cp src/native/android/app/build/outputs/apk/release/app-release.apk out/Harmony.apk
@@ -183,7 +203,7 @@ jobs:
           grep -q "versionName='$VERSION'" badging.txt
           CODE=$(sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" badging.txt)
           # The app reads this file to see if there is something newer (like latest.yml for PreCenter)
-          jq -n --arg version "$VERSION" --argjson code "$CODE" --arg notes "$NOTES" \
+          jq -n --arg version "$VERSION" --argjson code "$CODE" --rawfile notes notes.md \
             --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --argjson size "$(stat -c %s out/Harmony.apk)" \
             --arg sha256 "$(sha256sum out/Harmony.apk | cut -d' ' -f1)" \
             '{version: $version, tag: ("v" + $version), code: $code, notes: $notes, date: $date, file: "Harmony.apk", size: $size, sha256: $sha256}' > out/latest.json
@@ -210,7 +230,7 @@ jobs:
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
-          NOTES: ${{ inputs.notes }}
         run: |
           ls -l out
-          gh release create "v$VERSION" out/* --title "Harmony v$VERSION" --notes "$NOTES" --latest
+          jq -r .notes out/latest.json > notes.md
+          gh release create "v$VERSION" out/* --title "Harmony v$VERSION" --notes-file notes.md --latest
