@@ -1,8 +1,10 @@
 name: Build and publish release
 
 # This file lives in the PUBLIC harmony-releases repository, as .github/workflows/build-release.yml
-# It downloads the PRIVATE source code, builds the Android app, and publishes the release here.
-# Installed phones find the new version by its release tag (v1.0.1) and offer the update.
+# It downloads the PRIVATE source code, builds BOTH apps, and publishes them here in one release:
+#   Harmony.apk (Android, with latest.json)   and   Harmony-Setup.exe (Windows, with latest.yml)
+# Installed phones find the new version by its release tag (v1.0.1) and offer the update. Installed Windows apps update by themselves.
+# If one of the two cannot be built, nothing is published.
 
 on:
   workflow_dispatch:
@@ -25,6 +27,79 @@ env:
   SOURCE_REPO: markebora/harmony
 
 jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - name: Check the secrets
+        env:
+          SOURCE_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+          GOOGLE_DESKTOP_CLIENT_ID: ${{ secrets.GOOGLE_DESKTOP_CLIENT_ID }}
+          GOOGLE_DESKTOP_CLIENT_SECRET: ${{ secrets.GOOGLE_DESKTOP_CLIENT_SECRET }}
+        run: |
+          MISSING=
+          for NAME in SOURCE_TOKEN GOOGLE_DESKTOP_CLIENT_ID GOOGLE_DESKTOP_CLIENT_SECRET; do
+            if [ -z "${!NAME}" ]; then MISSING="$MISSING $NAME"; fi
+          done
+          if [ -n "$MISSING" ]; then echo "::error::Add these secrets first:$MISSING"; exit 1; fi
+
+      - name: Get the private source code
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          ref: main
+          path: src
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install
+        working-directory: src/desktop
+        run: npm install --no-audit --no-fund
+
+      - name: Put in the version, the Google client and Microsoft's runtime files
+        working-directory: src/desktop
+        env:
+          GOOGLE_DESKTOP_CLIENT_ID: ${{ secrets.GOOGLE_DESKTOP_CLIENT_ID }}
+          GOOGLE_DESKTOP_CLIENT_SECRET: ${{ secrets.GOOGLE_DESKTOP_CLIENT_SECRET }}
+        run: |
+          npm version "$VERSION" --no-git-tag-version --allow-same-version
+          node -e "const fs=require('fs'),c=require('./config.json');c.googleClientId=process.env.GOOGLE_DESKTOP_CLIENT_ID.trim();c.googleClientSecret=process.env.GOOGLE_DESKTOP_CLIENT_SECRET.trim();fs.writeFileSync('config.json',JSON.stringify(c,null,2))"
+          # the splitter needs these, and not every computer has them
+          cp /c/Windows/System32/{msvcp140,msvcp140_1,msvcp140_atomic_wait,vcruntime140,vcruntime140_1}.dll node_modules/onnxruntime-node/bin/napi-v6/win32/x64/
+
+      - name: Check the splitter and the sign-in
+        working-directory: src/desktop
+        run: npm test
+
+      - name: Build the installer
+        working-directory: src/desktop
+        run: npm run dist
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+      - name: Check the packed app
+        working-directory: src/desktop/dist
+        run: |
+          grep "version: $VERSION" latest.yml
+          win-unpacked/Harmony.exe --check-splitter
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            src/desktop/dist/Harmony-Setup.exe
+            src/desktop/dist/Harmony-Setup.exe.blockmap
+            src/desktop/dist/latest.yml
+          if-no-files-found: error
+
   android:
     runs-on: ubuntu-latest
     env:
@@ -114,8 +189,28 @@ jobs:
             '{version: $version, tag: ("v" + $version), code: $code, notes: $notes, date: $date, file: "Harmony.apk", size: $size, sha256: $sha256}' > out/latest.json
           cat out/latest.json
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: out/
+          if-no-files-found: error
+
+  publish:
+    needs: [android, windows]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ inputs.version }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
           NOTES: ${{ inputs.notes }}
-        run: gh release create "v$VERSION" out/* --title "Harmony v$VERSION" --notes "$NOTES" --latest
+        run: |
+          ls -l out
+          gh release create "v$VERSION" out/* --title "Harmony v$VERSION" --notes "$NOTES" --latest
